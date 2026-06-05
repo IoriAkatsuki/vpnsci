@@ -337,6 +337,12 @@
       "host": "webvpn.cpu.edu.cn",
       "crypto_key": "wrdvpnisthebest!",
       "crypto_iv": "wrdvpnisthebest!"
+    },
+    "南京邮电大学": {
+      "host": "https://vpn.njupt.edu.cn:8443",
+      "type": "enlink",
+      "crypto_key": "CASB2021EnLink!!",
+      "crypto_iv": "CASB2021EnLink!!"
     }
   },
   "吉林": {

@@ -52,7 +52,10 @@ class PaperFetcher:
             if entry.school_type == "ezproxy":
                 self._auth = EZProxyAuth(self.config, proxy_base=entry.host)
             else:
-                self._auth = WebVPNAuth(self.config, key=entry.key, iv=entry.iv)
+                # EnLink schools (e.g. NJUPT) use a distinct AES-CBC scheme;
+                # everything else keeps the default wrdvpn AES-CFB scheme.
+                mode = "enlink" if entry.school_type == "enlink" else "webvpn"
+                self._auth = WebVPNAuth(self.config, key=entry.key, iv=entry.iv, mode=mode)
         return self._auth
 
     @property

@@ -29,11 +29,19 @@ TEST_URL = "https://www.nature.com"
 WEBVPN_DEFAULT_KEY = b"wrdvpnisthebest!"
 
 
+def _pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
+    """Pad bytes to a multiple of block_size using PKCS#7 (matches Web Crypto)."""
+    pad_len = block_size - (len(data) % block_size)
+    return data + bytes([pad_len]) * pad_len
+
+
 class WebVPNAuth:
     """Manages WebVPN authentication and URL conversion.
 
     Supports Chinese university WebVPN systems (e.g. Tsinghua, ZJU).
-    URL conversion uses AES-CFB encryption on the hostname.
+    Two URL-conversion modes:
+    - "webvpn" (default): wrdvpn/deepin style, AES-CFB with IV prepended.
+    - "enlink": Sangfor EnLink style (e.g. NJUPT), AES-CBC + PKCS7, fixed IV.
     """
 
     def __init__(
@@ -41,11 +49,13 @@ class WebVPNAuth:
         config: Config | None = None,
         key: bytes | None = None,
         iv: bytes | None = None,
+        mode: str = "webvpn",
     ):
         self.config = config or Config()
         self.config.ensure_dirs()
         self._encrypt_key = key or WEBVPN_DEFAULT_KEY
         self._encrypt_iv = iv or self._encrypt_key
+        self._mode = mode
         self._session: requests.Session | None = None
         self._browser = None
         self._context = None
@@ -88,37 +98,54 @@ class WebVPNAuth:
         return self._session
 
     def convert_url(self, url: str) -> str:
-        """Convert a regular URL to a WebVPN URL using AES-CFB encryption.
+        """Convert a regular URL to a WebVPN URL.
 
-        Encrypts only the hostname; path and query are kept as-is.
-        Output: {webvpn_base}/{scheme}[-{port}]/{hex(IV)+hex(encrypted_host)}{path}?{query}
+        Dispatches to the encryption scheme for the configured mode:
+        - "webvpn": AES-CFB on hostname, IV prepended (wrdvpn/deepin).
+        - "enlink": AES-CBC + PKCS7 on host:port, fixed IV (Sangfor EnLink).
         """
         parsed = urlparse(url)
-        scheme = parsed.scheme.lower()
-        hostname = parsed.hostname
-        port = parsed.port
-        path = parsed.path
-        query = parsed.query
-
-        if not hostname:
+        if not parsed.hostname:
             return url
+        if self._mode == "enlink":
+            return self._convert_url_enlink(parsed)
+        return self._convert_url_webvpn(parsed)
 
-        # Encrypt hostname with AES-CFB
+    def _convert_url_webvpn(self, parsed) -> str:
+        """Build a wrdvpn-style WebVPN URL (AES-CFB, IV prepended to ciphertext).
+
+        Output: {webvpn_base}/{scheme}[-{port}]/{hex(IV)+hex(enc_host)}{path}?{query}
+        """
+        scheme = parsed.scheme.lower()
         cipher = AES.new(self._encrypt_key, AES.MODE_CFB, self._encrypt_iv, segment_size=128)
-        encrypted = cipher.encrypt(hostname.encode("utf-8"))
+        encrypted = cipher.encrypt(parsed.hostname.encode("utf-8"))
+        encrypted_hex = (
+            binascii.hexlify(self._encrypt_iv).decode()
+            + binascii.hexlify(encrypted).decode()
+        )
+        scheme_part = f"{scheme}-{parsed.port}" if parsed.port else scheme
+        result = f"{self._webvpn_base}/{scheme_part}/{encrypted_hex}{parsed.path}"
+        if parsed.query:
+            result += f"?{parsed.query}"
+        return result
 
-        # Build encrypted hex string: IV (16 bytes = 32 hex chars) + ciphertext
-        encrypted_hex = binascii.hexlify(self._encrypt_iv).decode() + binascii.hexlify(encrypted).decode()
+    def _convert_url_enlink(self, parsed) -> str:
+        """Build a Sangfor EnLink WebVPN URL (AES-CBC + PKCS7, fixed IV).
 
-        # Build scheme part (include port if non-standard)
-        scheme_part = scheme
-        if port:
-            scheme_part = f"{scheme}-{port}"
-
-        # Construct final URL
-        result = f"{self._webvpn_base}/{scheme_part}/{encrypted_hex}{path}"
-        if query:
-            result += f"?{query}"
+        Encrypts host (incl. non-standard port) and inserts the literal
+        "webvpn" prefix. Mirrors the NJUPT extension's buildVpnUrl().
+        Output: {webvpn_base}/{scheme}/webvpn{hex(enc_host)}{path}?{query}
+        """
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        cipher = AES.new(self._encrypt_key, AES.MODE_CBC, self._encrypt_iv)
+        encrypted = cipher.encrypt(_pkcs7_pad(host.encode("utf-8")))
+        encrypted_hex = binascii.hexlify(encrypted).decode()
+        result = f"{self._webvpn_base}/{scheme}/webvpn{encrypted_hex}{parsed.path}"
+        if parsed.query:
+            result += f"?{parsed.query}"
         return result
 
     def login(self, force: bool = False) -> bool:
@@ -300,45 +327,12 @@ class WebVPNAuth:
                     logger.info("Browser URL: %s", current_url)
                     last_url = current_url
 
-                # Detection 1: WebVPN session cookie (WebVPN schools)
-                # This cookie appears after CAS SSO completes and redirects back
+                # Detect login completion (mode-aware: wrdvpn / EnLink / generic)
                 cookies = self._context.cookies()
-                vpn_cookies = [
-                    c for c in cookies
-                    if "webvpn" in c.get("domain", "").lower()
-                    and c.get("name", "").startswith("wengine_vpn_ticket")
-                ]
-                if vpn_cookies:
-                    # Check if we're back on the WebVPN gateway (not still on CAS)
-                    parsed_url = urlparse(current_url)
-                    url_host = (parsed_url.hostname or "").lower()
-                    on_webvpn = url_host and "webvpn" in url_host
-                    if on_webvpn:
-                        logger.info("Login confirmed! VPN cookie + on gateway. URL=%s", current_url[:60])
-                        self._save_browser_cookies()
-                        print("\n  Login successful! Cookies saved. Browser kept alive for PDF download.\n")
-                        return True
-
-                # Detection 2: URL left login/CAS page (works for both WebVPN and EasyConnect)
-                on_login_page = (
-                    "/login" in current_url.lower()
-                    or "cas" in current_url.lower()
-                    or "/oauth/" in current_url.lower()
-                    or "/sso/" in current_url.lower()
-                    or "/wayf" in current_url.lower()
-                    or "/shibboleth" in current_url.lower()
-                )
-                if not on_login_page:
-                    is_gateway = (
-                        self._webvpn_base in current_url
-                        or "otrust" in current_url.lower()
-                        or "/portal/" in current_url.lower()
-                    )
-                    if is_gateway:
-                        logger.info("Login detected via URL! (url=%s)", current_url[:60])
-                        self._save_browser_cookies()
-                        print("\n  Login successful! Cookies saved. Browser kept alive for PDF download.\n")
-                        return True
+                if self._check_login_success(current_url, cookies):
+                    self._save_browser_cookies()
+                    print("\n  Login successful! Cookies saved. Browser kept alive for PDF download.\n")
+                    return True
 
             except Exception:
                 logger.warning("Browser connection lost.")
@@ -349,6 +343,54 @@ class WebVPNAuth:
 
         print("\n  Login timed out after 10 minutes.\n")
         self._close_browser()
+        return False
+
+    def _check_login_success(self, current_url: str, cookies: list[dict]) -> bool:
+        """Return True if the browser has completed login for the current mode.
+
+        Three detection cases:
+        1. wrdvpn WebVPN: wengine_vpn_ticket cookie + on a *.webvpn.* host.
+        2. EnLink (Sangfor, e.g. NJUPT): ENSSESSIONID cookie + back on gateway.
+        3. Generic: URL left the CAS/SSO login flow and reached the gateway.
+        """
+        url_lower = current_url.lower()
+        url_host = (urlparse(current_url).hostname or "").lower()
+
+        # Case 1: wrdvpn session cookie + on the webvpn gateway
+        has_webvpn_ticket = any(
+            "webvpn" in c.get("domain", "").lower()
+            and c.get("name", "").startswith("wengine_vpn_ticket")
+            for c in cookies
+        )
+        if has_webvpn_ticket and "webvpn" in url_host:
+            logger.info("Login confirmed (wrdvpn ticket). URL=%s", current_url[:60])
+            return True
+
+        # Case 2: EnLink session cookie + back on the configured gateway
+        if self._mode == "enlink":
+            has_enlink_session = any(
+                c.get("name", "") in ("ENSSESSIONID", "GUESTSESSIONID")
+                for c in cookies
+            )
+            if has_enlink_session and self._webvpn_base in current_url:
+                logger.info("Login confirmed (EnLink session). URL=%s", current_url[:60])
+                return True
+
+        # Case 3: left the login flow and reached the gateway
+        on_login_page = any(
+            marker in url_lower
+            for marker in ("/login", "cas", "/oauth/", "/sso/", "/wayf", "/shibboleth")
+        )
+        if on_login_page:
+            return False
+        is_gateway = (
+            self._webvpn_base in current_url
+            or "otrust" in url_lower
+            or "/portal/" in url_lower
+        )
+        if is_gateway:
+            logger.info("Login detected via URL. URL=%s", current_url[:60])
+            return True
         return False
 
     def _save_browser_cookies(self):
