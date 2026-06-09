@@ -149,7 +149,19 @@ async def fetch_paper(identifier: str, format: str = "markdown") -> str:
     paper = await asyncio.to_thread(fetcher.fetch, identifier)
 
     if not paper.full_text and not paper.abstract:
-        return f"Could not extract full text for: {identifier}\nTitle: {paper.title}\nURL: {paper.url}"
+        # 区分失败原因, 让调用方(Claude/用户)拿到可操作信息而非笼统"失败"
+        reason = paper.status_reason or "未能获取正文(可能无订阅权限或需额外认证)。"
+        lines = [
+            f"⚠️ 无法获取正文: {identifier}",
+            f"原因: {reason}",
+        ]
+        if paper.status:
+            lines.append(f"状态: {paper.status}")
+        if paper.title:
+            lines.append(f"标题: {paper.title}")
+        if paper.url:
+            lines.append(f"链接: {paper.url}")
+        return "\n".join(lines)
 
     if format == "json":
         return paper.to_json()

@@ -20,6 +20,9 @@ class Paper:
     source: str = ""  # "webvpn" | "open_access" | "arxiv"
     pdf_path: str = ""
     url: str = ""
+    # 获取状态: "ok" 拿到正文 | "metadata_only" 仅元数据 | "blocked" 被反爬/订阅墙拦截
+    status: str = "ok"
+    status_reason: str = ""  # 人类可读的失败原因, 供 CLI/MCP 回报给用户
 
     def to_json(self, indent: int = 2) -> str:
         """Serialize to JSON string."""
@@ -42,6 +45,10 @@ class Paper:
             lines.append(f"**Source:** {self.source}")
         if include_pdf_path and self.pdf_path:
             lines.append(f"**PDF saved to:** {self.pdf_path}")
+        if self.status and self.status != "ok":
+            lines.append(f"**Status:** {self.status}")
+            if self.status_reason:
+                lines.append(f"**无法获取正文原因:** {self.status_reason}")
         lines.append("")
 
         if self.abstract:

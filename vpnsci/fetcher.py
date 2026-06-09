@@ -106,6 +106,8 @@ class PaperFetcher:
 
         if not url:
             logger.error("Could not determine URL for: %s", identifier)
+            paper.status = "metadata_only"
+            paper.status_reason = "无法解析出文章 URL(DOI 可能无效或出版商未登记)。"
             return paper
 
         # Step 3: Try CARSI-authenticated publisher access (before WebVPN)
@@ -128,7 +130,8 @@ class PaperFetcher:
                 return pdf_paper
 
         # Step 4.5: Try browser-based PDF download (bypasses TLS fingerprinting)
-        if doi and not paper.pdf_path:
+        # 跳过已确认被 CF challenge 挡住的(经同一 EnLink 反代, 浏览器也过不了, 避免 cloakbrowser 空转)
+        if doi and not paper.pdf_path and paper.status != "blocked":
             browser_paper = self._try_browser_pdf_download(doi, url, paper)
             if browser_paper and len(browser_paper.full_text or "") >= MIN_FULLTEXT_LEN:
                 self._save_cache(browser_paper)
@@ -336,6 +339,14 @@ class PaperFetcher:
                 )
         except requests.RequestException as e:
             logger.warning("Failed to fetch publisher PDF: %s", e)
+            # 若是 CF challenge, 打标到 paper, 让后续 Step 4.5 浏览器路径跳过(经同一反代必然同样失败)
+            body = getattr(getattr(e, "response", None), "text", "") or ""
+            if self._looks_like_challenge(body):
+                paper.status = "blocked"
+                paper.status_reason = (
+                    "出版商 Cloudflare 验证页(经 WebVPN 反代时无法自动通过)。"
+                    "该出版商(如 Wiley/ACS)暂不支持经南邮 WebVPN 下载, 建议改用校内 IP 或 CARSI。"
+                )
 
         return None
 
@@ -718,6 +729,18 @@ class PaperFetcher:
             resp.raise_for_status()
         except requests.RequestException as e:
             logger.error("Failed to fetch via proxy: %s", e)
+            # 403/503 的响应体常是 Cloudflare challenge 页 — 明确回报而非笼统失败。
+            # (Wiley/ACS 经 EnLink 反代时, CF challenge 的 JS 回调被网关改写打断, 无法通过)
+            body = getattr(getattr(e, "response", None), "text", "") or ""
+            if self._looks_like_challenge(body):
+                paper.status = "blocked"
+                paper.status_reason = (
+                    "出版商 Cloudflare 验证页(经 WebVPN 反代时无法自动通过)。"
+                    "该出版商(如 Wiley/ACS)暂不支持经南邮 WebVPN 下载, 建议改用校内 IP 或 CARSI。"
+                )
+            else:
+                paper.status = "blocked"
+                paper.status_reason = f"经 WebVPN 访问出版商被拒绝({type(e).__name__})。可能无订阅或出版商拦截。"
             return paper
 
         content_type = resp.headers.get("content-type", "").lower()
@@ -733,6 +756,16 @@ class PaperFetcher:
         # HTML response - extract content
         extracted = html_extractor.extract(resp.text, resp.url)
         self._apply_extracted(paper, extracted)
+
+        # 检测 Cloudflare/反爬 challenge 页 — 经 EnLink 反代时 CF challenge 的 JS
+        # 回调被网关 URL 改写打断, 无法自动通过(Wiley/ACS 实测如此)。明确回报而非静默返回空。
+        if self._looks_like_challenge(resp.text):
+            paper.status = "blocked"
+            paper.status_reason = (
+                "出版商 Cloudflare 验证页(经 WebVPN 反代时无法自动通过)。"
+                "该出版商(如 Wiley/ACS)暂不支持经南邮 WebVPN 下载, 建议改用校内 IP 或 CARSI。"
+            )
+            logger.warning("检测到 Cloudflare challenge, 无法经 WebVPN 获取: %s", url)
 
         # Always try to find and download PDF for local storage
         pdf_url = self._find_pdf_link(resp.text, resp.url)
@@ -769,7 +802,28 @@ class PaperFetcher:
             if api_paper and len(api_paper.full_text or "") >= MIN_FULLTEXT_LEN:
                 return api_paper
 
+        # 最终状态判定: 拿到正文=ok; 否则区分 challenge(已在上面标 blocked) / 仅元数据
+        if len(paper.full_text or "") >= MIN_FULLTEXT_LEN:
+            paper.status = "ok"
+            paper.status_reason = ""
+        elif paper.status != "blocked":
+            paper.status = "metadata_only"
+            paper.status_reason = (
+                "未能获取正文(可能南邮无该刊订阅, 或出版商需额外认证)。已返回可得的元数据。"
+            )
+
         return paper
+
+    @staticmethod
+    def _looks_like_challenge(html: str) -> bool:
+        """判断 HTML 是否为 Cloudflare/反爬 challenge 页(而非真实文章页)。"""
+        if not html or len(html) > 80000:  # challenge 页通常很小(<40KB)
+            return False
+        low = html.lower()
+        signals = ("请稍候", "just a moment", "attention required",
+                   "checking your browser", "cf-browser-verification",
+                   "cf_chl", "_cf_chl_opt", "challenge-platform")
+        return any(s in low for s in signals)
 
     def _try_flaresolverr(self, url: str, paper: Paper) -> Paper | None:
         """Try fetching via FlareSolverr (bypasses Cloudflare)."""
