@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -24,6 +25,8 @@ mcp = FastMCP("vpnsci")
 
 # Lazy-initialized shared fetcher instance
 _fetcher: PaperFetcher | None = None
+# fetcher 内的浏览器(sync Playwright)绑定创建线程, 所有 fetch 固定在同一线程执行
+_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vpnsci-fetch")
 
 
 def _get_fetcher() -> PaperFetcher | None:
@@ -33,7 +36,7 @@ def _get_fetcher() -> PaperFetcher | None:
     if not config.school:
         return None
     if _fetcher is None:
-        _fetcher = PaperFetcher(config)
+        _fetcher = PaperFetcher(config, interactive=False)  # MCP 后台: 不弹浏览器窗口
     return _fetcher
 
 
@@ -146,7 +149,7 @@ async def fetch_paper(identifier: str, format: str = "markdown") -> str:
     if fetcher is None:
         return _SCHOOL_NOT_CONFIGURED
 
-    paper = await asyncio.to_thread(fetcher.fetch, identifier)
+    paper = await asyncio.get_running_loop().run_in_executor(_FETCH_EXECUTOR, fetcher.fetch, identifier)
 
     if not paper.full_text and not paper.abstract:
         # 区分失败原因, 让调用方(Claude/用户)拿到可操作信息而非笼统"失败"

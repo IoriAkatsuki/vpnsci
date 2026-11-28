@@ -1,5 +1,6 @@
 """Core paper fetching logic."""
 
+import base64
 import hashlib
 import json
 import logging
@@ -13,11 +14,14 @@ import requests
 
 from .auth import EZProxyAuth, WebVPNAuth
 from .http_utils import request_with_retry
+from . import carsi_browser, tunnel
 from .carsi import CARSIClient, detect_publisher
+from .cf_bypass import CFBypass
 from .config import Config
 from .extractors import html_extractor, pdf_extractor
 from .models import Paper
-from .sources import arxiv, unpaywall
+from .sources import arxiv, elsevier_api, unpaywall
+from .tunnel_browser import TunnelBrowser
 
 try:
     import cloakbrowser  # noqa: F401 — check availability
@@ -31,18 +35,35 @@ DOI_PATTERN = re.compile(r"^10\.\d{4,9}/[^\s]+$")
 
 # Minimum full_text length to consider a fetch "successful"
 MIN_FULLTEXT_LEN = 1000
+MIN_PDF_BYTES = 5000  # 小于此大小的 "PDF" 多为错误页
+PAGE_NAV_TIMEOUT_MS = 60_000
+PAGE_FETCH_TIMEOUT_MS = 120_000
+PAGE_IDLE_TIMEOUT_MS = 15_000
+
+# 浏览器验证页的完整标题(整标题匹配, 避免误伤 "Formal verification of ..." 等论文标题)
+CF_TITLE_SIGNALS = ("请稍候", "just a moment", "attention required! | cloudflare",
+                    "security verification", "security check", "verify you are human",
+                    "one more step")
+CF_WAIT_ROUNDS = 8
+CF_WAIT_INTERVAL_S = 5
 
 
 
 class PaperFetcher:
     """Main class for fetching academic papers."""
 
-    def __init__(self, config: Config | None = None):
+    def __init__(self, config: Config | None = None, interactive: bool = True):
         self.config = config or Config.load()
+        self._interactive = interactive  # False: 不弹登录窗口, 需要登录时回报 needs_login
         self.config.ensure_dirs()
         self._auth: WebVPNAuth | EZProxyAuth | None = None
         self._carsi: CARSIClient | None = None
+        self._carsi_browser: carsi_browser.CarsiBrowser | None = None
+        self._cf = CFBypass(self.config.flaresolverr_url)
         self._last_request_time = 0.0
+        self._tunnel_health = tunnel.HealthCache()
+        self._tunnel_browser = TunnelBrowser(self.config)
+        self._route_proxy = ""  # 本次 fetch 的隧道代理; 空串=原 WebVPN 路径
 
     @property
     def auth(self) -> WebVPNAuth | EZProxyAuth:
@@ -55,7 +76,8 @@ class PaperFetcher:
                 # EnLink schools (e.g. NJUPT) use a distinct AES-CBC scheme;
                 # everything else keeps the default wrdvpn AES-CFB scheme.
                 mode = "enlink" if entry.school_type == "enlink" else "webvpn"
-                self._auth = WebVPNAuth(self.config, key=entry.key, iv=entry.iv, mode=mode)
+                self._auth = WebVPNAuth(self.config, key=entry.key, iv=entry.iv, mode=mode,
+                                        interactive=self._interactive)
         return self._auth
 
     @property
@@ -88,6 +110,8 @@ class PaperFetcher:
                             len(cached.full_text or ""), doi)
 
         paper = Paper(doi=doi or "", url=url or "")
+        # 每次 fetch 判定一次路由: 隧道启用且健康 → 全程经隧道; 否则保持原 WebVPN 路径
+        self._set_route(tunnel.active_proxy(self.config, self._tunnel_health))
 
         # Step 1: Try Open Access sources first (if we have a DOI)
         if doi:
@@ -103,12 +127,29 @@ class PaperFetcher:
         if doi and not url:
             url = self._resolve_doi(doi)
             paper.url = url or ""
+        if url:
+            url = self._normalize_article_url(url)
 
         if not url:
             logger.error("Could not determine URL for: %s", identifier)
             paper.status = "metadata_only"
             paper.status_reason = "无法解析出文章 URL(DOI 可能无效或出版商未登记)。"
             return paper
+
+        if self._route_proxy:
+            paper = self._fetch_via_tunnel(doi, url, paper)
+            if paper.status == "ok" or not self._tunnel_lost():
+                return paper
+            logger.warning("Tunnel went down during fetch; retrying via WebVPN.")
+            self._set_route("")
+
+        # Step 2.5: CARSI 浏览器站点(Wiley)也先试 WebVPN(学校 IP, 秒级失败), 被 CF 拦再走 CARSI 机构登录
+        if doi and self.config.carsi_idp_entity_id and carsi_browser.site_for(url):
+            vpn_paper = self._try_publisher_pdf(doi, url, paper)
+            if vpn_paper and len(vpn_paper.full_text or "") >= MIN_FULLTEXT_LEN:
+                self._save_cache(vpn_paper)
+                return vpn_paper
+            return self._fetch_via_carsi_browser(doi, url, paper)
 
         # Step 3: Try CARSI-authenticated publisher access (before WebVPN)
         if self.config.carsi_enabled and doi:
@@ -131,7 +172,10 @@ class PaperFetcher:
 
         # Step 4.5: Try browser-based PDF download (bypasses TLS fingerprinting)
         # 跳过已确认被 CF challenge 挡住的(经同一 EnLink 反代, 浏览器也过不了, 避免 cloakbrowser 空转)
-        if doi and not paper.pdf_path and paper.status != "blocked":
+        # ScienceDirect 经 EnLink 实测: 挑战脚本 404 + 改路由后报 CPE00001, 浏览器路径必败, 跳过省约 1 分钟
+        if (doi and not paper.pdf_path and paper.status != "blocked"
+                and not self._is_elsevier_url(url)
+                and not getattr(self._auth, "needs_login", False)):
             browser_paper = self._try_browser_pdf_download(doi, url, paper)
             if browser_paper and len(browser_paper.full_text or "") >= MIN_FULLTEXT_LEN:
                 self._save_cache(browser_paper)
@@ -145,6 +189,157 @@ class PaperFetcher:
         if paper.doi and len(paper.full_text or "") >= MIN_FULLTEXT_LEN:
             self._save_cache(paper)
 
+        return paper
+
+    def _set_route(self, proxy_url: str) -> None:
+        """切换本次 fetch 的出口; 同线程不能并存两个 sync Playwright, 先关掉另一模式的浏览器。"""
+        self._route_proxy = proxy_url
+        self._cf.set_proxy(proxy_url)
+        if proxy_url:
+            if self._auth is not None and getattr(self._auth, "browser_context", None) is not None:
+                self._auth.close()
+        else:
+            self._tunnel_browser.close()
+
+    def _tunnel_lost(self) -> bool:
+        """隧道路径失败后重新探测(跳过健康缓存), 判断是否是隧道本身断了。"""
+        self._tunnel_health.invalidate()
+        return not self._tunnel_health.healthy(self._route_proxy)
+
+    def _gateway_url(self, url: str) -> str:
+        """隧道模式直接用原 URL; WebVPN 模式转换为网关 URL(失败时保留原 URL)。"""
+        if self._route_proxy:
+            return url
+        try:
+            return self.auth.convert_url(url)
+        except Exception:
+            return url
+
+    def _tunnel_get(self, url: str, **kwargs) -> requests.Response:
+        """经隧道代理的 GET(供 Elsevier API 等 http_get 注入点)。"""
+        kwargs.setdefault("timeout", 30)
+        proxies = {"http": self._route_proxy, "https": self._route_proxy}
+        return request_with_retry("GET", url, proxies=proxies, **kwargs)
+
+    def _fetch_via_tunnel(self, doi: str | None, url: str, paper: Paper) -> Paper:
+        """隧道模式: 学校出口 IP + 本地客户端指纹直连出版商, 不做 WebVPN URL 转换。
+
+        顺序: 浏览器(过 CF, 实测 Wiley/IEEE 可用) → requests+FlareSolverr(实测 ACS 可用)
+        → Elsevier API(若配置了 key) → HTML 正文。
+        """
+        paper.status, paper.status_reason = "ok", ""
+        got = self._tunnel_browser_pdf(doi, url, paper) if doi else None
+        if got is None and doi:
+            got = self._tunnel_requests_pdf(doi, url, paper)
+        if got is None and doi and self._is_elsevier_url(url):
+            got = self._try_elsevier_api(doi, paper)
+        if got is None:
+            got = self._tunnel_html(url, paper)
+        if len(got.full_text or "") >= MIN_FULLTEXT_LEN:
+            got.status, got.status_reason = "ok", ""
+            if got.doi:
+                self._save_cache(got)
+        elif got.status == "ok":
+            got.status = "metadata_only"
+            got.status_reason = ("经隧道(学校 IP)仍未取得正文: 可能学校未订阅该刊, "
+                                 "或出版商验证未通过。已返回可得的元数据。")
+        return got
+
+    def _tunnel_browser_pdf(self, doi: str, url: str, paper: Paper) -> Paper | None:
+        if not _HAS_CLOAKBROWSER:
+            return None
+        try:
+            ctx = self._tunnel_browser.context(self._route_proxy)
+            got = self._tunnel_page_fetch(ctx, doi, url, paper)
+            if got is None:
+                got = self._browser_pdf_download(ctx, url, doi, paper)
+        except Exception as e:  # 浏览器崩溃/代理断开: 重建上下文, 交给下一种方式
+            logger.warning("Tunnel browser download failed: %s", e)
+            self._tunnel_browser.close()
+            return None
+        if got:
+            got.source = "tunnel_browser"
+        return got
+
+    def _tunnel_requests_pdf(self, doi: str, url: str, paper: Paper) -> Paper | None:
+        pdf_url = self._build_publisher_pdf_url(doi, url)
+        if not pdf_url:
+            return None
+        self._rate_limit()
+        try:
+            resp = self._cf.get(pdf_url, landing_url=url, timeout=60)
+        except requests.RequestException as e:
+            logger.warning("Tunnel PDF request failed: %s", e)
+            return None
+        if resp.status_code != 200:
+            logger.info("Tunnel PDF URL gave HTTP %d", resp.status_code)
+            return None
+        return self._accept_pdf(doi, resp.content, paper, "tunnel")
+
+    def _tunnel_page_fetch(self, ctx, doi: str, url: str, paper: Paper) -> Paper | None:
+        """打开文章页(过 CF)后页内同源 fetch 构造的 PDF 地址; 实测 IEEE getPDF.jsp、Wiley pdfdirect 可用。"""
+        pdf_url = self._build_publisher_pdf_url(doi, url)
+        if not pdf_url:
+            return None
+        page = ctx.new_page()
+        try:
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=PAGE_NAV_TIMEOUT_MS)
+            except Exception as e:  # 超时/网络切换: 交给后面的整页导航流程重试
+                logger.info("In-page fetch: article navigation failed: %s", str(e)[:120])
+                return None
+            self._wait_cloudflare(page)
+            try:  # 机构登录态 cookie 常在页面加载后的 XHR 中下发(IEEE 实测)
+                page.wait_for_load_state("networkidle", timeout=PAGE_IDLE_TIMEOUT_MS)
+            except Exception:
+                logger.debug("Article page never went network-idle; fetching anyway")
+            res = page.evaluate(carsi_browser.FETCH_JS, [pdf_url, PAGE_FETCH_TIMEOUT_MS])
+        finally:
+            page.close()
+        if not isinstance(res, dict) or res.get("error"):
+            logger.info("In-page PDF fetch failed: %s", (res or {}).get("error") if isinstance(res, dict) else res)
+            return None
+        return self._accept_pdf(doi, base64.b64decode(res.get("b64") or ""), paper, "tunnel_browser")
+
+    def _accept_pdf(self, doi: str, body: bytes, paper: Paper, source: str) -> Paper | None:
+        """校验是真 PDF 后抽取正文并保存; 否则返回 None。"""
+        if body[:5] != b"%PDF-" or len(body) < MIN_PDF_BYTES:
+            logger.info("Tunnel response is not a PDF (%d bytes)", len(body))
+            return None
+        paper.full_text = pdf_extractor.extract_from_bytes(body)
+        pdf_path = self._save_pdf(doi, body)
+        paper.pdf_path = str(pdf_path) if pdf_path else ""
+        paper.source = source
+        return paper
+
+    def _tunnel_html(self, url: str, paper: Paper) -> Paper:
+        self._rate_limit()
+        try:
+            resp = self._cf.get(url, timeout=30)
+        except requests.RequestException as e:
+            logger.warning("Tunnel HTML request failed: %s", e)
+            return paper
+        if resp.status_code == 200 and "html" in resp.headers.get("content-type", ""):
+            self._apply_extracted(paper, html_extractor.extract(resp.text, resp.url))
+            paper.source = paper.source or "tunnel"
+        return paper
+
+    def _fetch_via_carsi_browser(self, doi: str, url: str, paper: Paper) -> Paper:
+        """CARSI + 无头浏览器下载; 失败时带可操作原因返回(该站点 WebVPN 必被 CF 拦, 不再回退)。"""
+        if self._carsi_browser is None:
+            self._carsi_browser = carsi_browser.CarsiBrowser(self.config)
+        result = self._carsi_browser.download(doi, url)
+        if not result.pdf:
+            paper.status = "metadata_only" if result.status == "not_entitled" else result.status
+            paper.status_reason = result.reason
+            return paper
+        paper.full_text = pdf_extractor.extract_from_bytes(result.pdf)
+        pdf_path = self._save_pdf(doi, result.pdf)
+        paper.pdf_path = str(pdf_path) if pdf_path else ""
+        paper.source = "carsi"
+        paper.status, paper.status_reason = "ok", ""
+        if len(paper.full_text or "") >= MIN_FULLTEXT_LEN:
+            self._save_cache(paper)
         return paper
 
     def _try_open_access(self, doi: str) -> Paper | None:
@@ -182,7 +377,8 @@ class PaperFetcher:
             paper.source = "open_access"
             self._rate_limit()
             try:
-                resp = request_with_retry("GET", oa.pdf_url, timeout=60, stream=True)
+                # 出版商自托管 OA PDF 常有 CF 挑战: 由 FlareSolverr 过挑战后交给 requests
+                resp = self._cf.get(oa.pdf_url, landing_url=oa.html_url or "", timeout=60)
                 resp.raise_for_status()
                 ct = resp.headers.get("content-type", "").lower()
                 if "pdf" in ct:
@@ -212,7 +408,7 @@ class PaperFetcher:
             paper.source = "open_access"
             self._rate_limit()
             try:
-                resp = request_with_retry("GET", oa.html_url, timeout=30)
+                resp = self._cf.get(oa.html_url, timeout=30)
                 resp.raise_for_status()
                 extracted = html_extractor.extract(resp.text, oa.html_url)
                 self._apply_extracted(paper, extracted)
@@ -231,7 +427,7 @@ class PaperFetcher:
                     logger.info("Found PDF link in OA HTML page: %s", pdf_url)
                     self._rate_limit()
                     try:
-                        pdf_resp = request_with_retry("GET", pdf_url, timeout=60)
+                        pdf_resp = self._cf.get(pdf_url, landing_url=oa.html_url, timeout=60)
                         pdf_resp.raise_for_status()
                         if "pdf" in pdf_resp.headers.get("content-type", "").lower():
                             pdf_bytes = pdf_resp.content
@@ -298,6 +494,11 @@ class PaperFetcher:
             pii_match = re.search(r"pii/([A-Z0-9]+)", resolved_url)
             if pii_match:
                 return f"https://www.sciencedirect.com/science/article/pii/{pii_match.group(1)}/pdfft"
+        elif "ieeexplore.ieee.org" in hostname:
+            # getPDF.jsp 直接返回 PDF; stamp.jsp 只是套 iframe 的 HTML 壳
+            ar_match = re.search(r"(?:/document/|arnumber=)(\d+)", resolved_url)
+            if ar_match:
+                return f"https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&arnumber={ar_match.group(1)}"
         return None
 
     def _try_publisher_pdf(self, doi: str, resolved_url: str, paper: Paper) -> Paper | None:
@@ -406,13 +607,23 @@ class PaperFetcher:
             except Exception:
                 pass
 
+    @staticmethod
+    def _normalize_article_url(url: str) -> str:
+        """linkinghub 中转页 → ScienceDirect 文章页。
+
+        必须在 URL 转换前处理: EnLink 会加密主机名, 导航后无法再从 URL 识别 linkinghub。
+        """
+        if "linkinghub.elsevier.com" in url:
+            pii_match = re.search(r"pii/([A-Z0-9]+)", url)
+            if pii_match:
+                return f"https://www.sciencedirect.com/science/article/pii/{pii_match.group(1)}"
+        return url
+
     def _browser_pdf_do(self, page, article_url: str, doi: str, paper: Paper) -> Paper | None:
         """Inner implementation — page lifecycle managed by caller."""
+        article_url = self._normalize_article_url(article_url)
         # Build proxied article URL (not PDF URL — avoid triggering Cloudflare)
-        try:
-            proxied_article = self.auth.convert_url(article_url)
-        except Exception:
-            proxied_article = article_url
+        proxied_article = self._gateway_url(article_url)
 
         logger.info("Browser: navigating to article page %s", proxied_article[:80])
         try:
@@ -421,14 +632,7 @@ class PaperFetcher:
             logger.warning("Navigation failed: %s", e)
 
         # Wait for Cloudflare challenge to resolve (scansci-pdf pattern: 6×5s)
-        for i in range(6):
-            title = page.title().lower()
-            if any(sig in title for sig in ("请稍候", "just a moment", "attention required",
-                                             "verify", "security check")):
-                logger.info("Cloudflare challenge detected, waiting... (%d/6)", i + 1)
-                time.sleep(5)
-            else:
-                break
+        self._wait_cloudflare(page)
 
         current_url = page.url
         current_title = page.title()
@@ -450,10 +654,7 @@ class PaperFetcher:
                 pii_match = re.search(r"pii/([A-Z0-9]+)", current_url)
                 if pii_match:
                     direct_url = f"https://www.sciencedirect.com/science/article/pii/{pii_match.group(1)}"
-                    try:
-                        proxied_direct = self.auth.convert_url(direct_url)
-                    except Exception:
-                        proxied_direct = direct_url
+                    proxied_direct = self._gateway_url(direct_url)
                     logger.info("Redirecting manually to: %s", proxied_direct[:80])
                     try:
                         page.goto(proxied_direct, wait_until="domcontentloaded", timeout=30000)
@@ -461,13 +662,7 @@ class PaperFetcher:
                     except Exception:
                         pass
                     # Wait for Cloudflare again
-                    for i in range(6):
-                        title = page.title().lower()
-                        if any(sig in title for sig in ("请稍候", "just a moment", "attention required", "verify")):
-                            logger.info("Cloudflare challenge, waiting... (%d/6)", i + 1)
-                            time.sleep(5)
-                        else:
-                            break
+                    self._wait_cloudflare(page)
                     current_url = page.url
 
         # Wait for page to fully load (avoid Execution context destroyed)
@@ -509,17 +704,16 @@ class PaperFetcher:
             })()
         """)
 
+        # 页面链接可能是 href="" 的 JS 按钮(如 ScienceDirect "View PDF"), 此时仍走已知路径兜底
         if not pdf_link or not isinstance(pdf_link, str):
-            logger.info("No PDF link found on article page")
-            return None
-
-        logger.info("Found PDF link on page: %s", pdf_link[:80])
-
-        # Build the full PDF URL (may be relative)
-        if pdf_link.startswith("/"):
-            from urllib.parse import urlparse
-            parsed = urlparse(current_url)
-            pdf_link = f"{parsed.scheme}://{parsed.netloc}{pdf_link}"
+            logger.info("No PDF link found on article page, falling back to known PDF URLs")
+            pdf_link = None
+        else:
+            logger.info("Found PDF link on page: %s", pdf_link[:80])
+            if pdf_link.startswith("/"):
+                from urllib.parse import urlparse
+                parsed = urlparse(current_url)
+                pdf_link = f"{parsed.scheme}://{parsed.netloc}{pdf_link}"
 
         # Capture PDF response during navigation
         captured_pdf = {"bytes": None}
@@ -536,18 +730,15 @@ class PaperFetcher:
 
         page.on("response", _on_response)
 
-        # Also try direct navigation to known PDF paths
-        pdf_paths = self._build_browser_pdf_paths(doi, current_url)
-
-        # Combine: try the discovered link first, then known paths
-        all_urls = [pdf_link]
+        # 已知 PDF 地址基于未加密的文章 URL 构造, 再经网关转换(EnLink 下 current_url 主机名已加密)
+        all_urls = [pdf_link] if pdf_link else []
+        for known in self._build_browser_pdf_urls(doi, article_url):
+            proxied = self._gateway_url(known)
+            if proxied not in all_urls:
+                all_urls.append(proxied)
         from urllib.parse import urlparse as _urlparse
         _parsed = _urlparse(current_url)
         _origin = f"{_parsed.scheme}://{_parsed.netloc}"
-        for p in pdf_paths:
-            full = _origin + p if p.startswith("/") else p
-            if full not in all_urls:
-                all_urls.append(full)
 
         for pdf_url in all_urls:
             if captured_pdf["bytes"]:
@@ -560,13 +751,7 @@ class PaperFetcher:
                 continue
 
             # Wait for Cloudflare if needed
-            for i in range(4):
-                title = page.title().lower()
-                if any(sig in title for sig in ("请稍候", "just a moment", "attention required", "verify")):
-                    logger.info("Cloudflare on PDF page, waiting... (%d/6)", i + 1)
-                    time.sleep(5)
-                else:
-                    break
+            self._wait_cloudflare(page, done=lambda: captured_pdf["bytes"] is not None)
 
             # Check if the page itself is a PDF (embedded viewer)
             if not captured_pdf["bytes"]:
@@ -626,31 +811,22 @@ class PaperFetcher:
         return None
 
     @staticmethod
-    def _build_browser_pdf_paths(doi: str, current_url: str) -> list[str]:
-        """Build PDF fetch paths relative to current origin (for in-browser fetch)."""
-        from urllib.parse import urlparse
-        parsed = urlparse(current_url)
+    def _build_browser_pdf_urls(doi: str, article_url: str) -> list[str]:
+        """基于未加密的文章 URL 构造浏览器导航用的绝对 PDF 地址。"""
+        parsed = urlparse(article_url)
+        host = parsed.netloc.lower()
         origin = f"{parsed.scheme}://{parsed.netloc}"
-        doi_suffix = doi.split("/", 1)[-1] if "/" in doi else doi
-
-        paths = []
-        # Elsevier/ScienceDirect paths
-        if "sciencedirect" in parsed.netloc or "elsevier" in parsed.netloc:
-            pii_match = re.search(r"pii/([A-Z0-9]+)", current_url)
-            if pii_match:
-                pii = pii_match.group(1)
-                paths.append(f"/science/article/pii/{pii}/pdfft")
-            paths.append(f"/doi/pdfdirect/{doi}")
-        # Springer
-        elif "springer" in parsed.netloc:
-            paths.append(f"/content/pdf/{doi}.pdf")
-        # Wiley
-        elif "wiley" in parsed.netloc:
-            paths.append(f"/doi/pdfdirect/{doi}")
-            paths.append(f"/doi/pdf/{doi}")
-        # Generic fallback
-        paths.append(f"/doi/pdf/{doi}")
-        return paths
+        if "sciencedirect" in host or "elsevier" in host:
+            pii_match = re.search(r"pii/([A-Z0-9]+)", article_url)
+            if not pii_match:
+                return []
+            base = f"https://www.sciencedirect.com/science/article/pii/{pii_match.group(1)}/pdfft"
+            return [f"{base}?isDTMRedir=true&download=true", base]
+        if "springer" in host:
+            return [f"{origin}/content/pdf/{doi}.pdf"]
+        if "wiley" in host:
+            return [f"{origin}/doi/pdfdirect/{doi}", f"{origin}/doi/pdf/{doi}"]
+        return [f"{origin}/doi/pdf/{doi}"]
 
     def _try_carsi_pdf(self, doi: str, resolved_url: str, paper: Paper) -> Paper | None:
         """Try to download publisher PDF via CARSI-authenticated session."""
@@ -720,6 +896,9 @@ class PaperFetcher:
         # Ensure we're authenticated
         if not self.auth.login():
             logger.error("Proxy authentication failed.")
+            if getattr(self.auth, "needs_login", False):
+                paper.status = "needs_login"
+                paper.status_reason = "WebVPN 会话已过期, 请运行 `vpnsci login` 重新登录(会打开浏览器窗口), 之后重试。"
             return paper
 
         paper.source = "webvpn"
@@ -754,7 +933,10 @@ class PaperFetcher:
             return paper
 
         # HTML response - extract content
-        extracted = html_extractor.extract(resp.text, resp.url)
+        # resp.url 是网关地址时(主机名已加密)用原始 URL 选适配器; 代理模式下保留真实跳转后的 URL
+        gateway = getattr(self.auth, "_webvpn_base", "")
+        adapter_url = url if gateway and resp.url.startswith(gateway) else resp.url
+        extracted = html_extractor.extract(resp.text, adapter_url)
         self._apply_extracted(paper, extracted)
 
         # 检测 Cloudflare/反爬 challenge 页 — 经 EnLink 反代时 CF challenge 的 JS
@@ -808,11 +990,42 @@ class PaperFetcher:
             paper.status_reason = ""
         elif paper.status != "blocked":
             paper.status = "metadata_only"
-            paper.status_reason = (
-                "未能获取正文(可能南邮无该刊订阅, 或出版商需额外认证)。已返回可得的元数据。"
-            )
+            paper.status_reason = self._metadata_only_reason(url)
 
         return paper
+
+    @staticmethod
+    def _is_elsevier_url(url: str) -> bool:
+        low = (url or "").lower()
+        return "sciencedirect" in low or "elsevier" in low
+
+    def _metadata_only_reason(self, url: str) -> str:
+        """仅拿到元数据时给出可操作的原因。"""
+        if self._is_elsevier_url(url) and not elsevier_api.get_api_key(self.config.elsevier_api_key):
+            return ("ScienceDirect 经 WebVPN 反代时 PDF/正文无法加载。可尝试配置 Elsevier API key"
+                    "(dev.elsevier.com 免费申请, vpnsci config-cmd --elsevier-api-key KEY), "
+                    "经学校出口 IP 请求 API 全文(尚未实测)。已返回可得的元数据。")
+        return "未能获取正文(可能南邮无该刊订阅, 或出版商需额外认证)。已返回可得的元数据。"
+
+    @staticmethod
+    def _is_challenge_title(title: str) -> bool:
+        """浏览器页标题是否为 Cloudflare/反爬验证页。"""
+        low = (title or "").strip().lower().rstrip(".…!")
+        return low in CF_TITLE_SIGNALS
+
+    def _wait_cloudflare(self, page, done=lambda: False) -> None:
+        """在验证页上轮询等待放行; done() 为真(如已捕获 PDF)时提前结束。"""
+        for i in range(CF_WAIT_ROUNDS):
+            if done():
+                return
+            try:
+                title = page.title()
+            except Exception:  # 跳转中执行上下文被销毁, 稍后再查
+                title = CF_TITLE_SIGNALS[0]
+            if not self._is_challenge_title(title):
+                return
+            logger.info("Cloudflare challenge, waiting... (%d/%d)", i + 1, CF_WAIT_ROUNDS)
+            time.sleep(CF_WAIT_INTERVAL_S)
 
     @staticmethod
     def _looks_like_challenge(html: str) -> bool:
@@ -858,7 +1071,6 @@ class PaperFetcher:
 
     def _try_elsevier_api(self, doi: str, paper: Paper) -> Paper | None:
         """Try fetching via Elsevier RetrievalAPI."""
-        from .sources import elsevier_api
 
         api_key = elsevier_api.get_api_key(self.config.elsevier_api_key)
         if not api_key:
@@ -866,10 +1078,12 @@ class PaperFetcher:
             return None
 
         logger.info("Trying Elsevier API for %s", doi)
+        # 经 VPN 出口请求, Elsevier 才会按学校 IP 识别机构订阅并返回全文
         data = elsevier_api.fetch_fulltext(
             doi,
             api_key=api_key,
             inst_token=self.config.elsevier_inst_token,
+            http_get=self._tunnel_get if self._route_proxy else self.auth.fetch,
         )
         if not data:
             return None
@@ -1109,3 +1323,7 @@ class PaperFetcher:
             self._auth.close()
         if self._carsi:
             self._carsi.close()
+        if self._carsi_browser:
+            self._carsi_browser.close()
+            self._carsi_browser = None
+        self._tunnel_browser.close()

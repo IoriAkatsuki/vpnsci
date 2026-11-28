@@ -21,11 +21,43 @@ class FlareSolverrClient:
 
     def is_available(self) -> bool:
         """Check if FlareSolverr is running."""
+        # /v1 只接受 POST(GET 返回 405), 健康检查要打服务根路径
+        root = self.base_url.rsplit("/v1", 1)[0] or self.base_url
         try:
-            resp = requests.get(self.base_url, timeout=3)
+            resp = requests.get(root, timeout=3)
             return resp.status_code == 200
         except requests.RequestException:
             return False
+
+    def solve(self, url: str, cookies: list[dict] | None = None,
+              max_timeout_ms: int = 90000, proxy: str = "") -> dict | None:
+        """过 Cloudflare 挑战并返回 {html, status, url, cookies, user_agent}; 失败返回 None。
+
+        cookies/user_agent 可交给 requests 复用(需同一出口 IP, 部分站点如 Wiley 不接受)。
+        """
+        payload = {"cmd": "request.get", "url": url, "maxTimeout": max_timeout_ms}
+        if cookies:
+            payload["cookies"] = [{"name": c["name"], "value": c["value"]} for c in cookies]
+        if proxy:  # 隧道模式: FlareSolverr 的 Chromium 也经隧道出口
+            payload["proxy"] = {"url": proxy}
+        try:
+            resp = requests.post(self.base_url, json=payload, timeout=max_timeout_ms / 1000 + 30)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("FlareSolverr solve failed: %s", e)
+            return None
+        if data.get("status") != "ok":
+            logger.warning("FlareSolverr could not solve %s: %s", url, data.get("message", ""))
+            return None
+        sol = data.get("solution") or {}
+        return {
+            "html": sol.get("response", ""),
+            "status": sol.get("status", 0),
+            "url": sol.get("url", url),
+            "cookies": sol.get("cookies", []),
+            "user_agent": sol.get("userAgent", ""),
+        }
 
     def get(self, url: str, wait_seconds: int = 8) -> str | None:
         """Fetch a URL through FlareSolverr, returning HTML content.

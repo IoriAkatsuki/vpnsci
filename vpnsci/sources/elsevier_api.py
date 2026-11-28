@@ -19,13 +19,14 @@ def get_api_key(config_key: str = "") -> str:
     return config_key or os.environ.get("ELSEVIER_API_KEY", "")
 
 
-def fetch_fulltext(doi: str, api_key: str, inst_token: str = "") -> dict | None:
+def fetch_fulltext(doi: str, api_key: str, inst_token: str = "", http_get=None) -> dict | None:
     """Fetch article full text via Elsevier RetrievalAPI.
 
     Args:
         doi: The article DOI.
         api_key: Elsevier API key.
         inst_token: Optional institutional token for enhanced access.
+        http_get: 可选的 GET 函数(如 WebVPN 会话的 fetch), 用于经机构出口 IP 请求。
 
     Returns:
         Dict with title, authors, abstract, full_text, figures, references,
@@ -43,7 +44,14 @@ def fetch_fulltext(doi: str, api_key: str, inst_token: str = "") -> dict | None:
         headers["X-ELS-Insttoken"] = inst_token
 
     try:
-        resp = request_with_retry("GET", url, headers=headers, timeout=30)
+        resp = None
+        if http_get is not None:
+            try:
+                resp = http_get(url, headers=headers, timeout=30)
+            except requests.RequestException as e:
+                logger.info("Elsevier API via gateway failed (%s), falling back to direct", e)
+        if resp is None:
+            resp = request_with_retry("GET", url, headers=headers, timeout=30)
         if resp.status_code == 401:
             logger.warning("Elsevier API: invalid API key")
             return None

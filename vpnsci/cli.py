@@ -22,6 +22,7 @@ from .config import Config
 from .fetcher import PaperFetcher
 from .schools import get_school, list_schools, search_schools
 from .sources import semantic_scholar
+from .tunnel_cli import tunnel_app
 
 app = typer.Typer(
     name="vpnsci",
@@ -29,6 +30,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+app.add_typer(tunnel_app, name="tunnel")
 
 
 def _setup_logging(verbose: bool = False):
@@ -403,6 +405,28 @@ def config_cmd(
 
 
 @app.command()
+def save_credentials(
+    username: str = typer.Option(..., "--username", "-u", prompt="学工号", help="学校统一认证账号"),
+):
+    """把统一认证账号密码存入系统钥匙环, 会话过期时自动无头登录。"""
+    import getpass
+    from .sso_autologin import save_credentials as _save
+    config = Config.load()
+    if not config.school:
+        console.print("[red]请先配置学校: vpnsci config-cmd --school 你的学校[/red]")
+        raise typer.Exit(1)
+    password = getpass.getpass("密码(不回显): ")
+    if not password:
+        console.print("[red]密码为空, 未保存。[/red]")
+        raise typer.Exit(1)
+    if _save(config.school, username, password):
+        console.print(f"[green]已存入系统钥匙环(学校: {config.school})。[/green]")
+    else:
+        console.print("[red]保存失败: 需要 secret-tool(libsecret) 与已解锁的系统钥匙环。[/red]")
+        raise typer.Exit(1)
+
+
+@app.command()
 def carsi_login(
     publisher: str = typer.Option("", "--publisher", "-p", help="Publisher (sciencedirect, springer, wiley, ieee, tandfonline, nature). Omit to pick from article URL."),
     url: str = typer.Option("", "--url", "-u", help="Article URL to auto-detect publisher."),
@@ -412,6 +436,15 @@ def carsi_login(
     """Authenticate via CARSI/Shibboleth federated login."""
     _setup_logging(verbose)
     config = Config.load()
+
+    # 新路径: 配置了 IdP entityID 且出版商在 carsi_browser.SITES 中(如 Wiley)
+    from . import carsi_browser
+    if config.carsi_idp_entity_id and publisher in carsi_browser.SITES:
+        if carsi_browser.interactive_sign_in(config, publisher):
+            console.print("[green]学校统一认证已刷新, 之后可无头下载。[/green]")
+            return
+        console.print("[red]CARSI 登录未完成(超时或窗口被关闭)。[/red]")
+        raise typer.Exit(1)
 
     if not config.carsi_enabled:
         console.print("[red]CARSI is not enabled. Run: vpnsci config-cmd --carsi-enable --carsi-school \"你的学校名\"[/red]")
