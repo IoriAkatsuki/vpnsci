@@ -70,7 +70,11 @@ vpnsci schools
 WebVPN 反代出去时，Cloudflare 看到的是网关的 TLS 指纹（HTTP/1.1），很多出版商会因此一直弹挑战。隧道模式用 [openenlink](https://github.com/Snowflyt/openenlink) 建立和客户端（SwordAgent）一样的全隧道，在本机开一个 SOCKS5 代理（`127.0.0.1:1088`）。这样出网是学校 IP，TLS 指纹是本机浏览器自己的，CF 不再拦截。
 
 - 隧道 token 由 vpnsci 自动获取：先用钥匙环里的账号无头登录 WebVPN，再调用 `/enlink/api/client/user/terminal/rules/<userId>`。token 只通过子进程的 stdin 传给 openenlink，不会出现在 argv、日志或文件里。
-- 需要带 `connect` 子命令的 openenlink（这个补丁还没合入上游）。
+- 需要带 `connect` 子命令的 openenlink：用 [IoriAkatsuki/openenlink](https://github.com/IoriAkatsuki/openenlink/tree/njupt) 的 `njupt` 分支（这个补丁还没合入上游）。
+
+  ```bash
+  git clone -b njupt https://github.com/IoriAkatsuki/openenlink.git
+  ```
 - 配置（`~/.vpnsci/config.json`）：
 
   ```json
