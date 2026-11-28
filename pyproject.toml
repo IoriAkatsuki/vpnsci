@@ -13,10 +13,11 @@ dependencies = [
     "requests>=2.31.0",
     "beautifulsoup4>=4.12.0",
     "lxml>=4.9.0",
-    "cloakbrowser>=0.1.0",
+    "cloakbrowser>=0.3,<0.4",  # 0.7.x 实测强制 license key, 锁在已验证的 0.3.x
     "pymupdf>=1.23.0",
-    "mcp[cli]>=1.0.0",
+    "mcp[cli]>=1.0,<2",  # 2.x 移除 FastMCP
     "pycryptodome>=3.15.0",
+    "PySocks>=1.7.1",  # 隧道模式: requests 走 socks5h:// 本地代理
 ]
 
 [project.scripts]

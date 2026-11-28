@@ -18,12 +18,18 @@ except ImportError:
     launch = None  # type: ignore[assignment]
     _HAS_CLOAKBROWSER = False
 
+from .browser_args import BROWSER_ARGS
 from .config import Config
+from .sso_autologin import fill_cas_form, has_password_form, load_credentials
 
 logger = logging.getLogger(__name__)
 
 # URL used to test if proxy session is valid
 TEST_URL = "https://www.nature.com"
+
+AUTO_LOGIN_TIMEOUT_S = 60
+AUTO_LOGIN_POLL_S = 2
+AUTO_LOGIN_COOLDOWN_S = 15 * 60  # 失败后冷却, 防止一次 fetch 内多处 login() 反复提交密码导致锁号
 
 # Default WebVPN encryption key (same for both AES key and IV)
 WEBVPN_DEFAULT_KEY = b"wrdvpnisthebest!"
@@ -50,8 +56,13 @@ class WebVPNAuth:
         key: bytes | None = None,
         iv: bytes | None = None,
         mode: str = "webvpn",
+        interactive: bool = True,
     ):
         self.config = config or Config()
+        # interactive=False(如 MCP 后台): 只用无头浏览器复用会话, 需要人工登录时置 needs_login 而非弹窗等待
+        self.interactive = interactive
+        self.needs_login = False
+        self._auto_login_failed_at = 0.0
         self.config.ensure_dirs()
         self._encrypt_key = key or WEBVPN_DEFAULT_KEY
         self._encrypt_iv = iv or self._encrypt_key
@@ -166,6 +177,7 @@ class WebVPNAuth:
         if self.config.proxy_url:
             logger.info("Proxy mode: skipping login (proxy handles auth).")
             return True
+        self.needs_login = False
 
         if not force and self._try_load_cookies():
             logger.info("Loaded saved cookies - session is valid.")
@@ -252,16 +264,18 @@ class WebVPNAuth:
             return False
 
         try:
-            # Use persistent context to keep WebVPN session alive across runs
-            from cloakbrowser import launch_persistent_context
-            profile_dir = self.config.chrome_profile_dir
-            Path(profile_dir).mkdir(parents=True, exist_ok=True)
-            self._context = launch_persistent_context(
-                user_data_dir=profile_dir,
-                headless=False, humanize=True,
-                args=["--disable-features=CrossOriginOpenerPolicy"],
-            )
-            self._browser = None  # persistent context manages its own browser
+            if not self._reuse_live_context():
+                # Use persistent context to keep WebVPN session alive across runs
+                from cloakbrowser import launch_persistent_context
+                profile_dir = self.config.chrome_profile_dir
+                Path(profile_dir).mkdir(parents=True, exist_ok=True)
+                self._context = launch_persistent_context(
+                    user_data_dir=profile_dir,
+                    headless=not self.interactive, humanize=True,
+                    args=BROWSER_ARGS,
+                )
+                self._browser = None  # persistent context manages its own browser
+            self._inject_saved_cookies()
             self._page = self._context.new_page()
         except Exception as e:
             logger.error("Failed to start CloakBrowser: %s", e)
@@ -292,7 +306,15 @@ class WebVPNAuth:
             self._save_browser_cookies()
             return True
 
-        # Session invalid — need to log in
+        # Session invalid — 先用钥匙环中的账号密码无头自动登录
+        if self._auto_login():
+            return True
+        if not self.interactive:
+            logger.info("WebVPN session expired; non-interactive mode, not opening a login window.")
+            self._close_browser()
+            self.needs_login = True
+            return False
+
         # Navigate to WebVPN base for login prompt
         self._page.goto(self._webvpn_base, wait_until="domcontentloaded")
 
@@ -345,6 +367,86 @@ class WebVPNAuth:
         self._close_browser()
         return False
 
+    def _inject_saved_cookies(self):
+        """把 cookies.json 中未过期的 cookie 注入浏览器上下文。
+
+        持久化 profile 不保留会话 cookie(expires=0), 不注入则每次浏览器下载都要重新登录。
+        """
+        try:
+            cookies = json.loads(Path(self.config.cookie_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        now = time.time()
+        usable = []
+        for c in cookies:
+            if not self._is_cookie_valid(c, now):
+                continue
+            c = dict(c)
+            if not c.get("expires"):
+                c.pop("expires", None)  # 会话 cookie: playwright 不接受 expires=0
+            usable.append(c)
+        if not usable:
+            return
+        try:
+            self._context.add_cookies(usable)
+            logger.info("Injected %d saved cookies into browser context", len(usable))
+        except Exception as e:
+            logger.warning("Failed to inject saved cookies: %s", e)
+
+    def _reuse_live_context(self) -> bool:
+        """已有存活的浏览器上下文则复用: 同线程重复启动 sync Playwright 会报 "Sync API inside the asyncio loop"。"""
+        if self._context is None:
+            return False
+        try:
+            self._context.pages  # 已关闭的上下文会抛异常
+        except Exception:
+            self._context = self._page = None
+            return False
+        if self._page is not None:
+            try:
+                self._page.close()
+            except Exception:
+                pass
+        logger.info("Reusing live browser context")
+        return True
+
+    def _auto_login(self) -> bool:
+        """用钥匙环账号密码自动登录统一认证(只试一次); 成功则保存 cookie。"""
+        if time.time() - self._auto_login_failed_at < AUTO_LOGIN_COOLDOWN_S:
+            logger.info("Auto-login failed recently; skipping (cooldown)")
+            return False
+        creds = load_credentials(self.config.school)
+        if not creds:
+            return False
+        page = self._page
+        page.goto(self._webvpn_base, wait_until="domcontentloaded")
+        deadline = time.time() + AUTO_LOGIN_TIMEOUT_S
+        submitted = False
+        last = ""
+        while time.time() < deadline:
+            time.sleep(AUTO_LOGIN_POLL_S)
+            if page.url != last:
+                last = page.url
+                logger.info("auto-login at: %s", last[:100])
+            try:
+                sso_btn = page.locator("button.sso:visible")  # EnLink 登录页的 "sso登录"
+                if not submitted and sso_btn.count() and not has_password_form(page):
+                    sso_btn.first.click()
+                    continue
+                if not submitted and fill_cas_form(page, *creds):
+                    submitted = True
+                    continue
+                # 统一认证仍有效时点 sso 会直接进门户, 不一定经过表单
+                if self._check_login_success(page.url, self._context.cookies()):
+                    self._save_browser_cookies()
+                    logger.info("WebVPN auto-login succeeded")
+                    return True
+            except Exception as e:  # 跳转中执行上下文被销毁等
+                logger.debug("auto-login poll: %s", type(e).__name__)
+        logger.warning("WebVPN auto-login did not complete (submitted=%s, last=%s)", submitted, page.url[:80])
+        self._auto_login_failed_at = time.time()
+        return False
+
     def _check_login_success(self, current_url: str, cookies: list[dict]) -> bool:
         """Return True if the browser has completed login for the current mode.
 
@@ -366,6 +468,15 @@ class WebVPNAuth:
             logger.info("Login confirmed (wrdvpn ticket). URL=%s", current_url[:60])
             return True
 
+        # 仍在登录流程中：EnLink 登录页(/enlink/sso/login)本身就在网关域名下，
+        # 且未认证时已下发 ENSSESSIONID/GUESTSESSIONID，必须先排除，否则误判成功
+        on_login_page = any(
+            marker in url_lower
+            for marker in ("/login", "cas", "/oauth/", "/sso/", "/wayf", "/shibboleth")
+        )
+        if on_login_page:
+            return False
+
         # Case 2: EnLink session cookie + back on the configured gateway
         if self._mode == "enlink":
             has_enlink_session = any(
@@ -377,12 +488,6 @@ class WebVPNAuth:
                 return True
 
         # Case 3: left the login flow and reached the gateway
-        on_login_page = any(
-            marker in url_lower
-            for marker in ("/login", "cas", "/oauth/", "/sso/", "/wayf", "/shibboleth")
-        )
-        if on_login_page:
-            return False
         is_gateway = (
             self._webvpn_base in current_url
             or "otrust" in url_lower
@@ -553,7 +658,7 @@ class EZProxyAuth:
         try:
             self._browser = launch(
                 headless=False, humanize=True,
-                args=["--disable-features=CrossOriginOpenerPolicy"],
+                args=BROWSER_ARGS,
             )
             self._context = self._browser.new_context()
             self._page = self._context.new_page()

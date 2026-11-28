@@ -16,6 +16,7 @@ except ImportError:
     launch = None  # type: ignore[assignment]
     _HAS_CLOAKBROWSER = False
 
+from .browser_args import BROWSER_ARGS
 from .config import Config
 
 logger = logging.getLogger(__name__)
@@ -172,7 +173,7 @@ class CARSIClient:
         try:
             browser = launch(
                 headless=False, humanize=True,
-                args=["--disable-features=CrossOriginOpenerPolicy"],
+                args=BROWSER_ARGS,
             )
             context = browser.new_context()
             page = context.new_page()

@@ -29,6 +29,13 @@ class Config:
     carsi_enabled: bool = False  # Enable CARSI/Shibboleth federated auth
     carsi_idp_name: str = ""  # University name for CARSI WAYF (e.g. "中国海洋大学")
     carsi_cookie_dir: str = ""  # Per-publisher CARSI cookies
+    # 学校 Shibboleth IdP entityID; 设置后对 carsi_browser.SITES 中的出版商走 CARSI+无头浏览器
+    carsi_idp_entity_id: str = ""  # e.g. https://idp.njupt.edu.cn/idp/shibboleth
+    carsi_profile_dir: str = ""  # CARSI 无头浏览器持久化 profile
+    # 易安联隧道(openenlink connect): 启用且健康时出版商流量经此代理, 不做 WebVPN URL 转换
+    tunnel_enabled: bool = False
+    tunnel_proxy_url: str = "socks5h://127.0.0.1:1088"
+    tunnel_command: str = ""  # 启动 openenlink 的命令前缀, 如 "node .../src/cli.ts"(shlex 切分)
     request_delay_min: float = 2.0
     request_delay_max: float = 5.0
 
@@ -44,6 +51,8 @@ class Config:
             self.chrome_profile_dir = str(base / "chrome-profile")
         if not self.carsi_cookie_dir:
             self.carsi_cookie_dir = str(base / "carsi_cookies")
+        if not self.carsi_profile_dir:
+            self.carsi_profile_dir = str(base / "carsi-profile")
         # Auto-resolve webvpn_base_url / ezproxy_base_url from school if not set
         if self.school and not self.webvpn_base_url and not self.ezproxy_base_url:
             try:
