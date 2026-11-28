@@ -1,0 +1,15 @@
+# systemd 用户单元: 复制到 ~/.config/systemd/user/ 后
+#   systemctl --user daemon-reload && systemctl --user enable --now vpnsci-tunnel
+[Unit]
+Description=vpnsci Enlink tunnel supervisor (openenlink connect, SOCKS5/HTTP on 127.0.0.1:1088)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/vpnsci tunnel run
+Restart=on-failure
+RestartSec=60
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
