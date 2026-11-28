@@ -57,6 +57,37 @@ vpnsci schools
 
 少数学校需要额外配置 VPN 代理，首次使用时 Agent 会自动提示。支持 WebVPN、EZproxy、EasyConnect、aTrust 四种接入方式。
 
+## 自动续期登录与 CARSI（以南京邮电大学 EnLink 为例）
+
+- **自动续期**：运行一次 `vpnsci save-credentials`，账号密码存入系统钥匙环（libsecret / `secret-tool`），不写入明文文件。WebVPN 会话或统一认证票据过期时，会用无头浏览器自动重新登录。自动登录每次只尝试一次，失败（例如出现验证码）时返回 `needs_login`，并附上处理建议。
+- **MCP 全程无头**：MCP 后台不会弹出浏览器窗口，需要人工介入时会在结果里返回状态和处理建议。
+- **CARSI**：在 `~/.vpnsci/config.json` 中设置 `carsi_idp_entity_id`（南邮为 `https://idp.njupt.edu.cn/idp/shibboleth`）之后，WebVPN 反代过不了 Cloudflare 的出版商会改走「机构登录 + 无头浏览器」（目前只有 Wiley）。IdP 的使用条款页会被自动勾选同意，属性发布会按出版商记住。
+- **FlareSolverr**：直连出版商（OA 页面、PDF）遇到 Cloudflare 挑战时，由 FlareSolverr 求解，再把 cookie 交给 requests 下载（实测 ACS 可以）。要求：服务与 vpnsci 出口相同（host 网络），且 Chromium 禁用 QUIC（策略 `QuicAllowed: false`）。
+- 浏览器统一使用 `--disable-quic`：HTTP/3 会绕过透明代理（如 OpenClash），导致出口 IP 跳变，Cloudflare 会因此反复挑战。
+
+## 易安联隧道（EnLink 全隧道，推荐）
+
+WebVPN 反代出去时，Cloudflare 看到的是网关的 TLS 指纹（HTTP/1.1），很多出版商会因此一直弹挑战。隧道模式用 [openenlink](https://github.com/Snowflyt/openenlink) 建立和客户端（SwordAgent）一样的全隧道，在本机开一个 SOCKS5 代理（`127.0.0.1:1088`）。这样出网是学校 IP，TLS 指纹是本机浏览器自己的，CF 不再拦截。
+
+- 隧道 token 由 vpnsci 自动获取：先用钥匙环里的账号无头登录 WebVPN，再调用 `/enlink/api/client/user/terminal/rules/<userId>`。token 只通过子进程的 stdin 传给 openenlink，不会出现在 argv、日志或文件里。
+- 需要带 `connect` 子命令的 openenlink（这个补丁还没合入上游）。
+- 配置（`~/.vpnsci/config.json`）：
+
+  ```json
+  {
+    "tunnel_enabled": true,
+    "tunnel_proxy_url": "socks5h://127.0.0.1:1088",
+    "tunnel_command": "node /path/to/openenlink/src/cli.ts"
+  }
+  ```
+
+- 管理命令：`vpnsci tunnel up | down | status`（`run` 在前台运行监管进程，供 systemd 调用）。监管进程掉线后会按退避重启。
+- 开机自启：把 `contrib/vpnsci-tunnel.service` 复制到 `~/.config/systemd/user/`，然后执行 `systemctl --user enable --now vpnsci-tunnel`。
+- 隧道健康时，出版商流量直接走代理，不做 WebVPN URL 转换；隧道不健康时，本次抓取自动回退 WebVPN → CARSI → FlareSolverr。
+- 南邮实测：IEEE、Wiley 走隧道可以下载 PDF；Elsevier 无 API key 时会被判为机器人；T&F 只能拿到摘要；RSC 的 id.rsc.org 无法访问。
+
+FlareSolverr 的 podman quadlet 和 Chromium 禁用 QUIC 的策略见 `contrib/flaresolverr.container` 和 `contrib/flaresolverr-policies/`。
+
 ## 环境要求
 
 - Python >= 3.10

@@ -1,0 +1,23 @@
+# vpnsci 用: Cloudflare 挑战求解服务(仅监听本机)
+# podman quadlet: 复制到 ~/.config/containers/systemd/, 策略目录复制到 ~/.config/flaresolverr/policies/
+#   systemctl --user daemon-reload && systemctl --user start flaresolverr
+[Unit]
+Description=FlareSolverr (Cloudflare challenge solver for vpnsci)
+
+[Container]
+Image=docker.io/flaresolverr/flaresolverr:latest
+ContainerName=flaresolverr
+# host 网络: 与本机出口一致, cf_clearance 绑定 IP 才能复用
+Network=host
+Environment=HOST=127.0.0.1
+Environment=PORT=8191
+Environment=LOG_LEVEL=info
+Environment=TZ=Asia/Shanghai
+# 禁用 QUIC: HTTP/3(UDP) 会绕过透明代理, 出口 IP 跳变导致 cf_clearance 无法交接给 requests
+Volume=%h/.config/flaresolverr/policies:/etc/chromium/policies/managed:ro,Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
