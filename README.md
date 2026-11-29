@@ -88,7 +88,8 @@ WebVPN 反代出去时，Cloudflare 看到的是网关的 TLS 指纹（HTTP/1.1�
 - 管理命令：`vpnsci tunnel up | down | status`（`run` 在前台运行监管进程，供 systemd 调用）。监管进程掉线后会按退避重启。
 - 开机自启：把 `contrib/vpnsci-tunnel.service` 复制到 `~/.config/systemd/user/`，然后执行 `systemctl --user enable --now vpnsci-tunnel`。
 - 隧道健康时，出版商流量直接走代理，不做 WebVPN URL 转换；隧道不健康时，本次抓取自动回退 WebVPN → CARSI → FlareSolverr。
-- 南邮实测：IEEE、Wiley 走隧道可以下载 PDF；Elsevier 无 API key 时会被判为机器人；T&F 只能拿到摘要；RSC 的 id.rsc.org 无法访问。
+- ScienceDirect（Elsevier）走隧道时用 CloakBrowser 无头浏览器：文章页和 `pdf.sciencedirectassets.com` 各有一道 Cloudflare Turnstile，会自动点击复选框；按 PII 找本文的 `pdfft` 链接，跳到 PDF 域后在页内 fetch。直接 fetch pdfft 或用 requests 请求都会被判为机器人（403）。
+- 南邮实测：IEEE、Wiley、Elsevier 走隧道都能下载 PDF（Elsevier 冷启动 15–60 秒，不需要 API key）；T&F 只能拿到摘要；RSC 的 id.rsc.org 无法访问。
 
 FlareSolverr 的 podman quadlet 和 Chromium 禁用 QUIC 的策略见 `contrib/flaresolverr.container` 和 `contrib/flaresolverr-policies/`。
 

@@ -14,7 +14,7 @@ import requests
 
 from .auth import EZProxyAuth, WebVPNAuth
 from .http_utils import request_with_retry
-from . import carsi_browser, tunnel
+from . import carsi_browser, elsevier_browser, tunnel, turnstile
 from .carsi import CARSIClient, detect_publisher
 from .cf_bypass import CFBypass
 from .config import Config
@@ -250,6 +250,9 @@ class PaperFetcher:
             return None
         try:
             ctx = self._tunnel_browser.context(self._route_proxy)
+            if self._is_elsevier_url(url):  # 需过两道 Turnstile 并按 PII 取 pdfft, 通用路径必被判机器人
+                body = elsevier_browser.download(ctx, url)
+                return self._accept_pdf(doi, body, paper, "tunnel_browser") if body else None
             got = self._tunnel_page_fetch(ctx, doi, url, paper)
             if got is None:
                 got = self._browser_pdf_download(ctx, url, doi, paper)
@@ -1025,6 +1028,8 @@ class PaperFetcher:
             if not self._is_challenge_title(title):
                 return
             logger.info("Cloudflare challenge, waiting... (%d/%d)", i + 1, CF_WAIT_ROUNDS)
+            if i >= 1:  # 先给非交互挑战自行放行的机会, 之后点 Turnstile 复选框(ScienceDirect 必须点)
+                turnstile.click_checkbox(page)
             time.sleep(CF_WAIT_INTERVAL_S)
 
     @staticmethod
