@@ -2,6 +2,8 @@
 
 学术论文全文获取工具，支持 100+ 中国高校。通过 MCP 协议接入 AI Agent，用自然语言搜索和获取论文。
 
+> 本仓库 fork 自 [Rimagination/vpnsci](https://github.com/Rimagination/vpnsci)，新增易安联（EnLink）全隧道、钥匙环自动续期、CARSI、FlareSolverr，以及 Wiley/IEEE/Elsevier 的无头下载（以南京邮电大学为例实测）。
+
 **获取原理**：
 1. 先找免费来源（Unpaywall、arXiv）
 2. 找不到则通过学校代理访问机构订阅资源（支持 WebVPN、EZproxy、EasyConnect、aTrust 四种方式）
@@ -17,7 +19,7 @@ vpnsci 通过 [MCP](https://modelcontextprotocol.io/) 协议接入 AI Agent，�
 
 对你的 AI Agent 说：
 
-> 帮我安装这个 MCP 包：https://github.com/Rimagination/vpnsci
+> 帮我安装这个 MCP 包：https://github.com/IoriAkatsuki/vpnsci
 
 **使用示例**：
 
@@ -33,7 +35,7 @@ vpnsci 通过 [MCP](https://modelcontextprotocol.io/) 协议接入 AI Agent，�
 
 ```bash
 # 安装
-pip install git+https://github.com/Rimagination/vpnsci
+pip install git+https://github.com/IoriAkatsuki/vpnsci
 
 # 配置学校
 vpnsci config-cmd --school 你的学校
